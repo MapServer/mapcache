@@ -5,7 +5,7 @@
  * Author:   Maris Nartiss and the MapServer team.
  *
  ******************************************************************************
- * Copyright (c) 1996-2022 Regents of the University of Minnesota.
+ * Copyright (c) 1996-2026 Regents of the University of Minnesota.
  *
  * Permission is hereby granted, free of charge, to any person obtaining a
  * copy of this software and associated documentation files (the "Software"),
@@ -51,9 +51,14 @@ struct mapcache_cache_lmdb {
   char *key_template;
   size_t max_size;
   unsigned int max_readers;
+  unsigned int env_flags;    /* MDB_NOMETASYNC, MDB_NOSYNC, MDB_WRITEMAP|MDB_MAPASYNC, MDB_NORDAHEAD */
   MDB_env *env;
   MDB_dbi dbi;
+  struct lmdb_env_s *env_s;
 };
+
+/* Flags with which a committed transaction may not yet be on stable storage */
+#define LMDB_RELAXED_SYNC_FLAGS (MDB_NOMETASYNC | MDB_NOSYNC | MDB_MAPASYNC)
 
 /* A LMDB DB environment for a single directory */
 typedef struct lmdb_env_s lmdb_env_s;
@@ -61,7 +66,18 @@ struct lmdb_env_s {
   MDB_env *env;
   MDB_dbi dbi;
   int is_open;
+  unsigned int env_flags;
+  /* This process committed a write transaction. Only ever set to 1, so
+   * concurrent updates from several threads are harmless. */
+  int wrote;
 };
+
+static void _mapcache_cache_lmdb_mark_written(mapcache_cache_lmdb *cache)
+{
+  if (cache->env_s) {
+    cache->env_s->wrote = 1;
+  }
+}
 
 /* A hash table of all open environments with directories as keys */
 static apr_hash_t* lmdb_env_ht = NULL;
@@ -145,7 +161,9 @@ static void _mapcache_cache_lmdb_delete(mapcache_context *ctx, mapcache_cache *p
   rc = mdb_txn_commit(txn);
   if (rc) {
     ctx->set_error(ctx,500,"lmdb failed to commit transaction for delete in %s:%s",cache->basedir,mdb_strerror(rc));
+    return;
   }
+  _mapcache_cache_lmdb_mark_written(cache);
 }
 
 static int _mapcache_cache_lmdb_get(mapcache_context *ctx, mapcache_cache *pcache, mapcache_tile *tile)
@@ -256,7 +274,9 @@ static void _mapcache_cache_lmdb_set(mapcache_context *ctx, mapcache_cache *pcac
   rc = mdb_txn_commit(txn);
   if (rc) {
     ctx->set_error(ctx,500,"lmdb failed to commit transaction for tile_set in %s:%s",cache->basedir,mdb_strerror(rc));
+    return;
   }
+  _mapcache_cache_lmdb_mark_written(cache);
 }
 
 static void _mapcache_cache_lmdb_multiset(mapcache_context *ctx, mapcache_cache *pcache, mapcache_tile *tiles, int ntiles)
@@ -323,7 +343,9 @@ static void _mapcache_cache_lmdb_multiset(mapcache_context *ctx, mapcache_cache 
   rc = mdb_txn_commit(txn);
   if (rc) {
     ctx->set_error(ctx,500,"lmdb failed to commit transaction for multiset in %s:%s",cache->basedir,mdb_strerror(rc));
+    return;
   }
+  _mapcache_cache_lmdb_mark_written(cache);
   return;
 
 abort_txn:
@@ -367,6 +389,35 @@ static void _mapcache_cache_lmdb_configuration_parse_xml(mapcache_context *ctx, 
     }
     dcache->max_readers = max_readers;
   }
+  /*
+   * Durability / performance trade-offs, see mapcache.xml.sample.
+   * Defaults: nometasync=true (set in mapcache_cache_lmdb_create), others false.
+   * <mapasync> is only offered together with MDB_WRITEMAP, as MDB_MAPASYNC
+   * has no effect without it.
+   */
+  {
+    static const struct { const char *name; unsigned int flags; } bool_opts[] = {
+      {"nometasync", MDB_NOMETASYNC},
+      {"nosync",     MDB_NOSYNC},
+      {"mapasync",   MDB_WRITEMAP | MDB_MAPASYNC},
+      {"nordahead",  MDB_NORDAHEAD},
+      {NULL, 0}
+    };
+    int i;
+    for (i = 0; bool_opts[i].name; i++) {
+      if ((cur_node = ezxml_child(node,bool_opts[i].name)) != NULL) {
+        if (!strcasecmp(cur_node->txt,"true")) {
+          dcache->env_flags |= bool_opts[i].flags;
+        } else if (!strcasecmp(cur_node->txt,"false")) {
+          dcache->env_flags &= ~bool_opts[i].flags;
+        } else {
+          ctx->set_error(ctx,400,"lmdb cache \"%s\": invalid <%s> value \"%s\" (expecting true or false)",
+                         cache->name,bool_opts[i].name,cur_node->txt);
+          return;
+        }
+      }
+    }
+  }
   if(!dcache->basedir) {
     ctx->set_error(ctx,500,"lmbd cache \"%s\" is missing <base> entry",cache->name);
     return;
@@ -403,6 +454,12 @@ static apr_status_t _lmdb_cleanup(void *data) {
       lmdb_env_s *env_s;
       apr_hash_this(hi, NULL, NULL, (void**)&env_s);
       if(env_s->is_open) {
+        /* With relaxed sync modes the last commits may still be only in
+         * the page cache. Flush them, but only if this process wrote
+         * anything, so read-only processes (e.g. CGI requests) pay nothing. */
+        if(env_s->wrote && (env_s->env_flags & LMDB_RELAXED_SYNC_FLAGS)) {
+          mdb_env_sync(env_s->env, 1);
+        }
         mdb_dbi_close(env_s->env, env_s->dbi);
         mdb_env_close(env_s->env);
         env_s->is_open = 0;
@@ -446,8 +503,14 @@ static void _mapcache_cache_lmdb_child_init(mapcache_context *ctx, mapcache_cach
 
   /* Environment for particular base dir is alreay open */
   if(env_s) {
+    if (env_s->env_flags != dcache->env_flags) {
+      ctx->log(ctx,MAPCACHE_WARN,"lmdb cache \"%s\" shares directory %s with another lmdb cache "
+               "configured with different nometasync/nosync/mapasync/nordahead settings; settings of the first one are used",
+               cache->name,dcache->basedir);
+    }
     dcache->env = env_s->env;
     dcache->dbi = env_s->dbi;
+    dcache->env_s = env_s;
     apr_thread_mutex_unlock(lmdb_env_mutex);
     return;
   }
@@ -483,7 +546,7 @@ static void _mapcache_cache_lmdb_child_init(mapcache_context *ctx, mapcache_cach
   if (dead) {
     ctx->log(ctx,MAPCACHE_NOTICE,"lmdb cleared %d stale readers of database %s",dead,dcache->basedir);
   }
-  rc = mdb_env_open(env_s->env, dcache->basedir, 0, 0664);
+  rc = mdb_env_open(env_s->env, dcache->basedir, dcache->env_flags, 0664);
   if (rc) {
     ctx->set_error(ctx,500,"lmdb failed to open environment of database %s:%s",dcache->basedir,mdb_strerror(rc));
     mdb_env_close(env_s->env);
@@ -510,8 +573,10 @@ static void _mapcache_cache_lmdb_child_init(mapcache_context *ctx, mapcache_cach
     goto cleanup;
   }
   env_s->is_open = 1;
+  env_s->env_flags = dcache->env_flags;
   dcache->env = env_s->env;
   dcache->dbi = env_s->dbi;
+  dcache->env_s = env_s;
   apr_hash_set(lmdb_env_ht, dcache->basedir, APR_HASH_KEY_STRING, env_s);
 
 cleanup:
@@ -542,6 +607,7 @@ mapcache_cache* mapcache_cache_lmdb_create(mapcache_context *ctx)
   cache->basedir = NULL;
   cache->key_template = NULL;
   cache->max_readers = 0;
+  cache->env_flags = MDB_NOMETASYNC; /* tile cache, losing the last tile on OS crash is fine */
   return (mapcache_cache*)cache;
 }
 
