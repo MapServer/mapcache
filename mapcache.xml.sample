@@ -492,7 +492,79 @@
       <key_template>{tileset}-{grid}-{dim}-{z}-{y}-{x}.{ext}</key_template>
       -->
    </cache>
-   
+
+   <!-- LMDB cache
+     stores tiles in a single LMDB (Lightning Memory-Mapped Database) environment.
+   -->
+   <cache name="lmdb" type="lmdb">
+      <!-- base (required)
+         existing, writable directory where data.mdb and lock.mdb are stored -->
+      <base>/tmp/lmdb/</base>
+      <!-- key_template (optional), same meaning as for the bdb cache
+      <key_template>{tileset}-{grid}-{dim}-{z}-{y}-{x}.{ext}</key_template>
+      -->
+      <!-- max_size (optional): maximum database size in thousands of memory
+         pages (64 = ~250MiB with 4KiB pages) -->
+      <max_size>64</max_size>
+      <!-- max_readers (optional): maximum concurrent readers (LMDB default 126) -->
+
+      <!-- Durability vs. write performance
+
+         Every stored tile (or metatile) is one LMDB write transaction, and
+         LMDB allows only one writer at a time for the whole server. Write
+         throughput is therefore bounded by how fast the storage can flush
+         data to stable storage (fdatasync). On network / cloud block storage
+         this can be tens of milliseconds or worse.
+
+         The options below only matter for OS crashes, power loss or storage
+         failures. If only MapCache / Apache crashes, committed tiles are
+         never lost or damaged in any mode. In relaxed modes, a process that
+         wrote tiles flushes the database when it exits normally.
+
+         nometasync (default: true)
+            One fdatasync per commit instead of two: the meta page is flushed
+            with the next commit. A system crash may undo the last
+            transaction, but the database is never corrupted. Set to false
+            for fully durable commits.
+
+         nosync (default: false)
+            No fdatasync on commit at all; the kernel writes the data back
+            on its own schedule. Write speed is that of memory.
+            WARNING: a system crash may lose recent tiles AND may CORRUPT the
+            database, unless the filesystem preserves write order (e.g. ZFS,
+            btrfs, ext4 with data=journal - NOT ext4 data=ordered, the
+            default, nor xfs). A corrupted cache shows up as lmdb errors or
+            crashing MapCache processes; stop MapCache, delete data.mdb and
+            lock.mdb and re-seed.
+            How long data stays only in memory is controlled by the kernel,
+            system-wide, e.g. in /etc/sysctl.d/:
+              vm.dirty_expire_centisecs = 1000        (write back after 10s;
+                                                       default 3000 = 30s)
+              vm.dirty_background_bytes = 134217728   (start writeback at
+                                                       128MiB of dirty data)
+            or, limited to the cache file only, run periodically (e.g. from
+            a systemd timer):
+              sync -d /path/to/base/data.mdb
+
+         mapasync (default: false)
+            Write through a writable memory map (MDB_WRITEMAP) and flush it
+            asynchronously (MDB_MAPASYNC). Similar speed to nosync.
+            WARNING: a system crash is LIKELY to CORRUPT the database on ANY
+            filesystem. Only use it when the cache can be thrown away and
+            re-seeded at any time. data.mdb is created at its full max_size
+            (as a sparse file).
+
+         nordahead (default: false)
+            Disable OS readahead on the database. Only affects reads; helps
+            random tile access when the database is much larger than RAM.
+
+      <nometasync>true</nometasync>
+      <nosync>false</nosync>
+      <mapasync>false</mapasync>
+      <nordahead>false</nordahead>
+      -->
+   </cache>
+
    <!-- Tokyo Cabinet cache
    -->
    <cache name="tc" type="tokyocabinet">
