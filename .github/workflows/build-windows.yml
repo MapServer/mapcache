@@ -18,8 +18,10 @@ jobs:
             Set-Location -Path "${{github.workspace}}"
             New-Item -Path . -Name "sdk" -ItemType "directory"
             Set-Location -Path "sdk"
-            curl -O https://download.gisinternals.com/sdk/downloads/release-1930-x64-dev.zip
-            unzip -qq release-1930-x64-dev.zip
+            curl.exe -fsSL -O https://download.gisinternals.com/sdk/downloads/release-1930-x64-dev.zip
+            if ($LASTEXITCODE -ne 0) { throw "SDK download failed" }
+            tar.exe -xf release-1930-x64-dev.zip
+            if ($LASTEXITCODE -ne 0) { throw "SDK extraction failed" }
             $sdkprefix = "${{github.workspace}}\sdk\release-1930-x64"
             Set-Location -Path "$sdkprefix\lib"
             Copy-Item -Path "libfcgi.lib" -Destination "fcgi.lib"
