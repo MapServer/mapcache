@@ -24,6 +24,7 @@
 # DEALINGS IN THE SOFTWARE.
 # ****************************************************************************/
 
+import glob
 import os
 import pytest
 import numpy as np
@@ -193,3 +194,17 @@ def test_sqlite_tiles(setup_test_environment):
     )
     assert ok0
     assert ok1
+
+
+def test_sqlite_sharded_metatiles(setup_test_environment):
+    run_seeder("sqlite-sharded-tileset", "0,1")
+    files = glob.glob(os.path.join(TILE_CACHE_BASE_DIR, "sharded", "*.sqlite"))
+    assert files
+    for db_file in files:
+        shard = os.path.splitext(os.path.basename(db_file))[0]
+        con = sqlite3.connect(db_file)
+        tiles = con.execute("SELECT z, x, y FROM tiles").fetchall()
+        con.close()
+        assert tiles
+        for z, x, y in tiles:
+            assert f"{z}-{x // 3}-{y // 3}" == shard

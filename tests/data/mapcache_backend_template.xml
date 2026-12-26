@@ -66,6 +66,20 @@
         <resample>NEAREST</resample>
         <metatile>1 1</metatile>
     </tileset>
+    <!-- 3x3 tiles per file, so some of the 2x2 metatiles span several files -->
+    <cache name="sqlite-sharded" type="sqlite3">
+        <dbfile>TILE_CACHE_BASE_DIR/sharded/{z}-{div_x}-{div_y}.sqlite</dbfile>
+        <xcount>3</xcount>
+        <ycount>3</ycount>
+    </cache>
+    <tileset name="sqlite-sharded-tileset">
+        <cache>sqlite-sharded</cache>
+        <source>synthetic-source</source>
+        <grid>synthetic_grid</grid>
+        <format>PNG</format>
+        <resample>NEAREST</resample>
+        <metatile>2 2</metatile>
+    </tileset>
     <service type="wmts" enabled="true"/>
     <service type="wms" enabled="true"/>
     <log_level>debug</log_level>
