@@ -777,29 +777,40 @@ static void _mapcache_cache_sqlite_set(mapcache_context *ctx, mapcache_cache *pc
   mapcache_sqlite_release_conn(ctx, pc);
 }
 
+/* the tiles may belong to different files if dbfile is a template: use one transaction for each run of tiles in the same file */
+static void _multi_set(mapcache_context *ctx, mapcache_cache_sqlite *cache, mapcache_tile *tiles, int ntiles,
+                       void (*single_set)(mapcache_context*, mapcache_cache_sqlite*, mapcache_tile*, struct sqlite_conn*))
+{
+  int i = 0;
+  while (i < ntiles) {
+    char *dbfile, *next_dbfile;
+    struct sqlite_conn *conn;
+    mapcache_pooled_connection *pc = mapcache_sqlite_get_conn(ctx,cache,&tiles[i],0);
+    if (GC_HAS_ERROR(ctx)) {
+      mapcache_sqlite_release_conn(ctx, pc);
+      return;
+    }
+    conn = SQLITE_CONN(pc);
+    _mapcache_cache_sqlite_filename_for_tile(ctx,cache,&tiles[i],&dbfile);
+    sqlite3_exec(conn->handle, "BEGIN TRANSACTION", 0, 0, 0);
+    do {
+      single_set(ctx,cache,&tiles[i],conn);
+      if(GC_HAS_ERROR(ctx) || ++i == ntiles) break;
+      _mapcache_cache_sqlite_filename_for_tile(ctx,cache,&tiles[i],&next_dbfile);
+    } while (!strcmp(dbfile,next_dbfile));
+    if (GC_HAS_ERROR(ctx)) {
+      sqlite3_exec(conn->handle, "ROLLBACK TRANSACTION", 0, 0, 0);
+      mapcache_sqlite_release_conn(ctx, pc);
+      return;
+    }
+    sqlite3_exec(conn->handle, "END TRANSACTION", 0, 0, 0);
+    mapcache_sqlite_release_conn(ctx, pc);
+  }
+}
+
 static void _mapcache_cache_sqlite_multi_set(mapcache_context *ctx, mapcache_cache *pcache, mapcache_tile *tiles, int ntiles)
 {
-  mapcache_cache_sqlite *cache = (mapcache_cache_sqlite*)pcache;
-  int i;
-  struct sqlite_conn *conn;
-  mapcache_pooled_connection *pc = mapcache_sqlite_get_conn(ctx,cache,&tiles[0],0);
-  if (GC_HAS_ERROR(ctx)) {
-    mapcache_sqlite_release_conn(ctx, pc);
-    return;
-  }
-  conn = SQLITE_CONN(pc);
-  sqlite3_exec(conn->handle, "BEGIN TRANSACTION", 0, 0, 0);
-  for (i = 0; i < ntiles; i++) {
-    mapcache_tile *tile = &tiles[i];
-    _single_sqlitetile_set(ctx,cache, tile,conn);
-    if(GC_HAS_ERROR(ctx)) break;
-  }
-  if (GC_HAS_ERROR(ctx)) {
-    sqlite3_exec(conn->handle, "ROLLBACK TRANSACTION", 0, 0, 0);
-  } else {
-    sqlite3_exec(conn->handle, "END TRANSACTION", 0, 0, 0);
-  }
-  mapcache_sqlite_release_conn(ctx, pc);
+  _multi_set(ctx, (mapcache_cache_sqlite*)pcache, tiles, ntiles, _single_sqlitetile_set);
 }
 
 static void _mapcache_cache_mbtiles_set(mapcache_context *ctx, mapcache_cache *pcache, mapcache_tile *tile)
@@ -833,8 +844,6 @@ static void _mapcache_cache_mbtiles_multi_set(mapcache_context *ctx, mapcache_ca
 {
   int i;
   mapcache_cache_sqlite *cache = (mapcache_cache_sqlite*)pcache;
-  mapcache_pooled_connection *pc;
-  struct sqlite_conn *conn;
 
   /* decode/encode image data before going into the sqlite write lock */
   for (i = 0; i < ntiles; i++) {
@@ -849,25 +858,7 @@ static void _mapcache_cache_mbtiles_multi_set(mapcache_context *ctx, mapcache_ca
       GC_CHECK_ERROR(ctx);
     }
   }
-  pc = mapcache_sqlite_get_conn(ctx,cache,&tiles[0],0);
-  if (GC_HAS_ERROR(ctx)) {
-    mapcache_sqlite_release_conn(ctx, pc);
-    return;
-  }
-  conn = SQLITE_CONN(pc);
-
-  sqlite3_exec(conn->handle, "BEGIN TRANSACTION", 0, 0, 0);
-  for (i = 0; i < ntiles; i++) {
-    mapcache_tile *tile = &tiles[i];
-    _single_mbtile_set(ctx,cache,tile,conn);
-    if(GC_HAS_ERROR(ctx)) break;
-  }
-  if (GC_HAS_ERROR(ctx)) {
-    sqlite3_exec(conn->handle, "ROLLBACK TRANSACTION", 0, 0, 0);
-  } else {
-    sqlite3_exec(conn->handle, "END TRANSACTION", 0, 0, 0);
-  }
-  mapcache_sqlite_release_conn(ctx, pc);
+  _multi_set(ctx, cache, tiles, ntiles, _single_mbtile_set);
 }
 
 static void _mapcache_cache_sqlite_configuration_parse_xml(mapcache_context *ctx, ezxml_t node, mapcache_cache *pcache, mapcache_cfg *config)
